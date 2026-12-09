@@ -6,20 +6,30 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hc.client5.http.ClientProtocolException;
+import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -226,6 +236,108 @@ public class DFHttpClientTest {
         }
 
         Assertions.assertEquals(totalRequisicoes, requisicoesRecebidas.get());
+    }
+
+    @Test
+    public void deveLancarConnectTimeoutExceptionQuandoServidorNaoAceitarAConexaoNoPrazo() throws Exception {
+        // Com a fila de conexoes pendentes (backlog) cheia o kernel descarta o SYN seguinte - para o cliente,
+        // e um host que nao responde, o cenario do timeout de conexao (porta fechada daria "connection refused" imediato).
+        try (ServerSocket semAceite = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            final List<Socket> filaCheia = new ArrayList<>();
+            try {
+                for (int i = 0; i < 5; i++) {
+                    final Socket socket = new Socket();
+                    filaCheia.add(socket);
+                    try {
+                        socket.connect(semAceite.getLocalSocketAddress(), 200);
+                    } catch (final IOException filaJaCheia) {
+                        break;
+                    }
+                }
+                final DFConfigTeste configComTimeoutDeConexaoCurto = new DFConfigTeste() {
+                    @Override
+                    public int getTimeoutRequisicaoEmMillis() {
+                        return 300;
+                    }
+                };
+                this.httpClient = new DFHttpClient(SSLContext.getDefault(), configComTimeoutDeConexaoCurto);
+                final String endpoint = "http://127.0.0.1:" + semAceite.getLocalPort() + "/";
+
+                final long inicio = System.nanoTime();
+                Assertions.assertThrows(ConnectTimeoutException.class, () -> this.httpClient.postSoap(endpoint, "acao", "<envelope/>"));
+                Assertions.assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - inicio) < 5_000);
+            } finally {
+                for (final Socket socket : filaCheia) {
+                    socket.close();
+                }
+            }
+        }
+    }
+
+    @Test
+    public void deveFecharSemEsperarOCloseNotifyDoServidorTls() throws Exception {
+        // Regressao: no JDK 8 < 8u261 o close GRACEFUL do httpclient5 (SSLSocket em camada, autoClose=false) espera o
+        // close_notify do servidor sem timeout (a conexao devolvida ao pool fica com SO_TIMEOUT 0). A SEFAZ nao responde
+        // o close_notify, entao o close() so retornava quando ela derrubava a conexao ociosa (~2 min).
+        final SSLContext sslContext = sslContextLocalhost();
+        final CountDownLatch encerrarServidor = new CountDownLatch(1);
+        try (SSLServerSocket servidorTls = (SSLServerSocket) sslContext.getServerSocketFactory().createServerSocket(0, 0, InetAddress.getLoopbackAddress())) {
+            final Thread atendimento = new Thread(() -> {
+                try (Socket conexao = servidorTls.accept()) {
+                    lerRequisicaoHttp(conexao.getInputStream());
+                    final OutputStream saida = conexao.getOutputStream();
+                    saida.write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n<ok/>".getBytes(StandardCharsets.US_ASCII));
+                    saida.flush();
+                    // como a SEFAZ: mantem a conexao aberta e nunca le/responde o close_notify do cliente
+                    encerrarServidor.await();
+                } catch (final Exception ignorada) {
+                }
+            });
+            atendimento.setDaemon(true);
+            atendimento.start();
+
+            final DFHttpClient cliente = new DFHttpClient(sslContext, new DFConfigTeste());
+            Assertions.assertEquals("<ok/>", cliente.postSoap("https://localhost:" + servidorTls.getLocalPort() + "/", "acao", "<envelope/>"));
+
+            Assertions.assertTimeoutPreemptively(Duration.ofSeconds(2), cliente::close);
+        } finally {
+            encerrarServidor.countDown();
+        }
+    }
+
+    private static SSLContext sslContextLocalhost() throws Exception {
+        final char[] senha = "senha123".toCharArray();
+        final KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        try (InputStream entrada = DFHttpClientTest.class.getResourceAsStream("localhost-teste.p12")) {
+            keyStore.load(entrada, senha);
+        }
+        final KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(keyStore, senha);
+        final TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(keyStore);
+        final SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
+        return sslContext;
+    }
+
+    private static void lerRequisicaoHttp(final InputStream entrada) throws IOException {
+        final StringBuilder cabecalho = new StringBuilder();
+        while (!cabecalho.toString().endsWith("\r\n\r\n")) {
+            final int lido = entrada.read();
+            if (lido == -1) {
+                throw new IOException("conexao encerrada antes do fim do cabecalho");
+            }
+            cabecalho.append((char) lido);
+        }
+        int restante = 0;
+        for (final String linha : cabecalho.toString().split("\r\n")) {
+            if (linha.toLowerCase().startsWith("content-length:")) {
+                restante = Integer.parseInt(linha.substring("content-length:".length()).trim());
+            }
+        }
+        while (restante > 0 && entrada.read() != -1) {
+            restante--;
+        }
     }
 
     private String iniciarServidor(final HttpHandler handler) throws IOException {

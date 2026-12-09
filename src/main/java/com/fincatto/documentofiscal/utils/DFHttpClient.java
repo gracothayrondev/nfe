@@ -18,6 +18,7 @@ import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.apache.hc.core5.http.io.entity.StringEntity;
 import org.apache.hc.core5.reactor.ssl.SSLBufferMode;
 import org.apache.hc.core5.util.TimeValue;
+import org.apache.hc.core5.io.CloseMode;
 import org.apache.hc.core5.util.Timeout;
 
 import javax.net.ssl.SSLContext;
@@ -179,7 +180,9 @@ public class DFHttpClient implements Closeable {
     @Override
     public void close() throws IOException {
         if(this.httpClient != null) {
-            this.httpClient.close();
+            // IMMEDIATE fecha o socket base direto. O GRACEFUL chama SSLSocket.close(), que no JDK 8 < 8u261
+            // (socket TLS em camada, autoClose=false) espera o close_notify da SEFAZ ate estourar o SO_TIMEOUT.
+            this.httpClient.close(CloseMode.IMMEDIATE);
         }
     }
 }
