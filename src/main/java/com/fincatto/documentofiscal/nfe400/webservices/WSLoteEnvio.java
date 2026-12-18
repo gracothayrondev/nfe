@@ -5,6 +5,7 @@ import com.fincatto.documentofiscal.DFModelo;
 import com.fincatto.documentofiscal.nfe.NFTipoEmissao;
 import com.fincatto.documentofiscal.nfe.NFeConfig;
 import com.fincatto.documentofiscal.nfe400.classes.NFAutorizador400;
+import com.fincatto.documentofiscal.nfe400.classes.NFTipoImpressao;
 import com.fincatto.documentofiscal.nfe400.classes.lote.envio.NFLoteEnvio;
 import com.fincatto.documentofiscal.nfe400.classes.lote.envio.NFLoteEnvioRetorno;
 import com.fincatto.documentofiscal.nfe400.classes.lote.envio.NFLoteEnvioRetornoDados;
@@ -14,6 +15,9 @@ import com.fincatto.documentofiscal.nfe400.utils.NFGeraChave;
 import com.fincatto.documentofiscal.nfe400.utils.qrcode20.NFGeraQRCode20;
 import com.fincatto.documentofiscal.nfe400.utils.qrcode20.NFGeraQRCodeContingenciaOffline20;
 import com.fincatto.documentofiscal.nfe400.utils.qrcode20.NFGeraQRCodeEmissaoNormal20;
+import com.fincatto.documentofiscal.nfe400.utils.qrcode30.NFGeraQRCode30;
+import com.fincatto.documentofiscal.nfe400.utils.qrcode30.NFGeraQRCodeContingenciaOffline30;
+import com.fincatto.documentofiscal.nfe400.utils.qrcode30.NFGeraQRCodeEmissaoNormal30;
 import com.fincatto.documentofiscal.utils.DFAssinaturaDigital;
 import com.fincatto.documentofiscal.utils.DFHttpClient;
 import com.fincatto.documentofiscal.utils.DFSoapEnvelope;
@@ -73,6 +77,13 @@ class WSLoteEnvio implements DFLog {
         for (final NFNota nota : loteAssinado.getNotas()) {
             switch (nota.getInfo().getIdentificacao().getModelo()) {
                 case NFE:
+                    if (NFTipoImpressao.DANFE_SIMPLIFICADO_TIPO_2.equals(nota.getInfo().getIdentificacao().getTipoImpressao())) {
+                        final NFGeraQRCode30 geraQRCode30 = getNfGeraQRCode30(nota);
+
+                        nota.setInfoSuplementar(new NFNotaInfoSuplementar());
+                        nota.getInfoSuplementar().setUrlConsultaChaveAcesso(geraQRCode30.urlConsultaChaveAcesso());
+                        nota.getInfoSuplementar().setQrCode(geraQRCode30.getQRCode());
+                    }
                     qtdNF++;
                     break;
                 case NFCE:
@@ -102,6 +113,17 @@ class WSLoteEnvio implements DFLog {
             return new NFGeraQRCodeContingenciaOffline20(nota, this.config);
         } else {
             throw new IllegalArgumentException("QRCode 2.0 Tipo Emissao nao implementado: "
+                    + nota.getInfo().getIdentificacao().getTipoEmissao().getDescricao());
+        }
+    }
+
+    private NFGeraQRCode30 getNfGeraQRCode30(NFNota nota) {
+        if (NFTipoEmissao.EMISSAO_NORMAL.equals(nota.getInfo().getIdentificacao().getTipoEmissao())) {
+            return new NFGeraQRCodeEmissaoNormal30(nota, this.config);
+        } else if (NFTipoEmissao.CONTIGENCIA_OFFLINE.equals(nota.getInfo().getIdentificacao().getTipoEmissao())) {
+            return new NFGeraQRCodeContingenciaOffline30(nota, this.config);
+        } else {
+            throw new IllegalArgumentException("QRCode 3.0 Tipo Emissao nao implementado: "
                     + nota.getInfo().getIdentificacao().getTipoEmissao().getDescricao());
         }
     }
